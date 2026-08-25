@@ -1,0 +1,6 @@
+{"sessionId":"d26d7a","runId":"post-fix","hypothesisId":"A","location":"helm-lightning-server-functions.sh:install","message":"resolved server image before helm upgrade","data":{"serverImage":"ghcr.io/zetaris/lightning-server:v2.4.1.0-latest","imageRepo":"ghcr.io/zetaris","resolvedRegistry":"ghcr.io","registrySecretName":"regdocker","secretRegistries":"auths
+ghcr.io","saPullSecrets":"regdocker zetaris-test-sa-dockercfg-t5ktn"}},"timestamp":1782928557000}
+{"sessionId":"d26d7a","runId":"post-fix-tag","hypothesisId":"A","location":"helm-lightning-server-functions.sh:install","message":"resolved server image before helm upgrade","data":{"serverImage":"ghcr.io/zetaris/lightning-server:4.1.0-latest","imageRepo":"ghcr.io/zetaris","resolvedRegistry":"ghcr.io","registrySecretName":"regdocker","secretRegistries":"auths
+ghcr.io","saPullSecrets":"regdocker zetaris-test-sa-dockercfg-t5ktn"}},"timestamp":1782928632000}
+{"sessionId":"d26d7a","runId":"pre-fix","hypothesisId":"A","location":"helm-lightning-server-functions.sh:install","message":"resolved server image before helm upgrade","data":{"serverImage":"ghcr.io/zetaris/lightning-server:4.1.0-latest","imageRepo":"ghcr.io/zetaris","resolvedRegistry":"ghcr.io","registrySecretName":"regdocker","secretRegistries":"auths
+ghcr.io","saPullSecrets":"regdocker zetaris-test-sa-dockercfg-rpmtf"}},"timestamp":1782928916000}

@@ -1,0 +1,37 @@
+apiVersion: serving.kserve.io/v1beta1
+kind: InferenceService
+metadata:
+  name: taxi-anomaly-detector
+spec:
+  predictor:
+    containers:
+      - name: kserve-container
+        # ── Replace with your registry/image ──────────────────────────
+        image: quay.io/your-org/taxi-anomaly-serve:latest
+        ports:
+          - containerPort: 8080
+            protocol: TCP
+        env:
+          - name: MODEL_S3_ENDPOINT
+            value: http://minio:9000
+          - name: MODEL_S3_BUCKET
+            value: dev-data
+          - name: MODEL_S3_KEY
+            value: models/taxi-anomaly/model.joblib
+          - name: AWS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef:
+                name: aws-connection-minio
+                key: AWS_ACCESS_KEY_ID
+          - name: AWS_SECRET_ACCESS_KEY
+            valueFrom:
+              secretKeyRef:
+                name: aws-connection-minio
+                key: AWS_SECRET_ACCESS_KEY
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 2
+            memory: 2Gi

@@ -13,6 +13,7 @@ Deploy a data science workbench with MinIO storage and Jupyter notebooks to find
   - [Required user permissions](#required-user-permissions)
 - [Deploy](#deploy)
   - [Prerequisites](#prerequisites)
+  - [Make commands](#make-commands)
   - [Installation](#installation)
   - [Configuration](#configuration)
   - [Validating the deployment](#validating-the-deployment)
@@ -44,25 +45,31 @@ In production, **Zetaris** can serve as the upstream data platform; MinIO holds 
 
 ```mermaid
 flowchart LR
-    subgraph OpenShift["OpenShift AI namespace"]
+    Git["GitHub repo<br/>notebooks/"]
+    ChartBundle["Chart embedded notebooks<br/>fallback bundle"]
+
+    subgraph ns["OpenShift AI namespace"]
         Helm["Helm chart"]
-        MinIO["MinIO\n(dev-data, data)"]
-        Notebook["Jupyter Workbench\n(s2i-generic-data-science-notebook)"]
-        DC["Data Connections\n(taxi-dev-data, taxi-data)"]
-        Jobs["Post-install Jobs\n(buckets, data upload)"]
-        Init["git-sync initContainer\n(+ embedded fallback)"]
+        MinIO["MinIO<br/>dev-data and data buckets"]
+        Jobs["Post-install Jobs<br/>buckets and data import"]
+        DC["Data Connections<br/>taxi-dev-data and taxi-data"]
+
+        subgraph workbench["Jupyter Workbench pod"]
+            Init["git-sync initContainer<br/>embedded fallback"]
+            Notebook["Notebook runtime"]
+            Init --> Notebook
+        end
     end
 
     Helm --> MinIO
     Helm --> Jobs
-    Jobs --> MinIO
-    Helm --> Notebook
     Helm --> DC
+    Helm --> Notebook
+    Jobs --> MinIO
     DC --> MinIO
     Notebook --> MinIO
-    Init --> Notebook
-    Git["GitHub repo\n(notebooks/)"] -.-> Init
-    ChartFiles["chart/files/notebooks\n(fallback bundle)"] -.-> Init
+    Git -.-> Init
+    ChartBundle -.-> Init
 ```
 
 **Components deployed by the chart:**
@@ -138,38 +145,59 @@ Before deploying, ensure you have:
 oc get imagestreamtag -n redhat-ods-applications | grep generic-data-science
 ```
 
-### Installation
+### Make commands
 
-#### Option A: Using the Makefile (recommended)
+The repository includes a Makefile for OpenShift project and Helm chart lifecycle. Run `make help` to list targets and the current configuration.
 
-The Makefile manages project creation, Helm install/uninstall, and auto-detects OpenShift AI settings:
+| Command | Description |
+|---------|-------------|
+| `make help` | List available targets and configuration |
+| `make create-project` | Create the OpenShift project (`oc new-project`) |
+| `make install` | Update chart dependencies and install the Helm release |
+| `make uninstall` | Uninstall the Helm release |
+| `make delete-project` | Delete the OpenShift project |
+
+**Configuration variables** (override on the command line):
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NAMESPACE` | `ai-taxi-anomaly-detector` | OpenShift project name |
 | `RELEASE_NAME` | `ai-taxi-anomaly-detector` | Helm release name |
-| `OPENSHIFT_USER` | `oc whoami` | Workbench owner (required) |
-| `DASHBOARD_HOST` | rhods-dashboard route host | Required for dashboard links |
+| `CHART_DIR` | `chart` | Path to the Helm chart |
 | `TIMEOUT` | `15m` | Helm `--wait` timeout |
+| `OPENSHIFT_USER` | `oc whoami` | Workbench owner (required for `install`) |
+| `DASHBOARD_HOST` | rhods-dashboard route host | Required for dashboard links |
+
+**Quick start:**
 
 ```bash
 git clone https://github.com/rh-ai-quickstart/ai-taxi-anomaly-detector.git
 cd ai-taxi-anomaly-detector
 
-# Create the OpenShift project
-make create-project NAMESPACE=ai-taxi-anomaly-detector
-
-# Install (auto-detects oc whoami and rhods-dashboard route)
-make install NAMESPACE=ai-taxi-anomaly-detector
+make create-project
+make install
 ```
 
-Override detection if needed:
+`install` auto-detects `OPENSHIFT_USER` and `DASHBOARD_HOST` from your `oc` session. Override them if needed:
 
 ```bash
 make install NAMESPACE=my-taxi-demo \
   OPENSHIFT_USER="$(oc whoami)" \
   DASHBOARD_HOST="$(oc get route rhods-dashboard -n redhat-ods-applications -o jsonpath='{.spec.host}')"
 ```
+
+**Tear down:**
+
+```bash
+make uninstall
+make delete-project
+```
+
+### Installation
+
+#### Option A: Using the Makefile (recommended)
+
+See [Make commands](#make-commands) for the full target reference. The typical flow is `make create-project` followed by `make install`.
 
 #### Option B: Manual installation
 
@@ -190,13 +218,9 @@ oc new-project ${NAMESPACE}
 3. Update chart dependencies and install:
 
 ```bash
-helm dependency update ./chart
-helm upgrade --install ai-taxi-anomaly-detector ./chart \
-  --namespace ${NAMESPACE} \
-  --set notebook.username="$(oc whoami)" \
-  --set notebook.dashboard.host="$(oc get route rhods-dashboard -n redhat-ods-applications -o jsonpath='{.spec.host}')" \
-  --wait \
-  --timeout 15m
+make install
+# or with a diff namespace
+make install NAMSPACE=your-name-space
 ```
 
 ### Configuration
@@ -277,10 +301,7 @@ oc delete pod -n ${NAMESPACE} -l notebook-name=ai-taxi-anomaly-detector-notebook
 
 #### Using the Makefile
 
-```bash
-make uninstall NAMESPACE=ai-taxi-anomaly-detector
-make delete-project NAMESPACE=ai-taxi-anomaly-detector
-```
+See [Make commands](#make-commands). Run `make uninstall` then `make delete-project`.
 
 #### Manual deletion
 
