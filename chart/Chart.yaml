@@ -1,6 +1,6 @@
 apiVersion: v2
 name: ai-taxi-anomaly-detector
-description: Taxi anomaly detection quickstart for OpenShift AI with MinIO storage
+description: Taxi anomaly detection quickstart for OpenShift AI with MinIO, Data Science Pipelines, and Qdrant
 type: application
 version: 0.1.0
 appVersion: "1.0.0"
@@ -10,6 +10,8 @@ keywords:
   - openshift-ai
   - taxi
   - zetaris
+  - pipelines
+  - qdrant
 home: https://github.com/rh-ai-quickstart/ai-taxi-anomaly-detector
 maintainers:
   - name: Red Hat AI Quickstart Team

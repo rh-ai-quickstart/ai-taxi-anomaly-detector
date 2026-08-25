@@ -1,0 +1,351 @@
+# PIPELINE DEFINITION
+# Name: taxi-anomaly-detector
+# Description: Train Isolation Forest on NYC TLC trips in MinIO, score a month, and persist flagged anomalies to Qdrant.
+# Inputs:
+#    contamination: float [Default: 0.02]
+#    model_upload_url: str [Default: 's3://dev-data/models/taxi-anomaly/model.joblib']
+#    qdrant_url: str [Default: 'http://qdrant:6333']
+#    s3_bucket: str [Default: 'data']
+#    s3_prefix: str [Default: 'tlc-trip-data']
+#    sample: int [Default: 50000.0]
+#    score_month: str [Default: '2026-01']
+#    train_end: str [Default: '2025-12']
+#    train_start: str [Default: '2025-10']
+#    trip_types: str [Default: 'yellow_tripdata,green_tripdata']
+components:
+  comp-score-and-persist:
+    executorLabel: exec-score-and-persist
+    inputDefinitions:
+      parameters:
+        data_dir:
+          defaultValue: /tmp/tlc-trip-data
+          isOptional: true
+          parameterType: STRING
+        model_uri:
+          parameterType: STRING
+        qdrant_url:
+          parameterType: STRING
+        s3_bucket:
+          parameterType: STRING
+        s3_prefix:
+          parameterType: STRING
+        sample:
+          parameterType: NUMBER_INTEGER
+        score_month:
+          parameterType: STRING
+        trip_types:
+          parameterType: STRING
+    outputDefinitions:
+      parameters:
+        n_flagged:
+          parameterType: NUMBER_INTEGER
+        n_scored:
+          parameterType: NUMBER_INTEGER
+        threshold:
+          parameterType: NUMBER_DOUBLE
+  comp-train-model:
+    executorLabel: exec-train-model
+    inputDefinitions:
+      parameters:
+        contamination:
+          parameterType: NUMBER_DOUBLE
+        data_dir:
+          defaultValue: /tmp/tlc-trip-data
+          isOptional: true
+          parameterType: STRING
+        model_upload_url:
+          parameterType: STRING
+        s3_bucket:
+          parameterType: STRING
+        s3_prefix:
+          parameterType: STRING
+        sample:
+          parameterType: NUMBER_INTEGER
+        train_end:
+          parameterType: STRING
+        train_start:
+          parameterType: STRING
+        trip_types:
+          parameterType: STRING
+    outputDefinitions:
+      parameters:
+        model_uri:
+          parameterType: STRING
+        n_train:
+          parameterType: NUMBER_INTEGER
+        threshold:
+          parameterType: NUMBER_DOUBLE
+deploymentSpec:
+  executors:
+    exec-score-and-persist:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - score_and_persist
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'scikit-learn>=1.3.0'\
+          \ 'pandas>=2.0.0' 'pyarrow>=12.0.0' 'numpy>=1.24.0' 'joblib>=1.3.0' 'boto3>=1.34.0'\
+          \ 'qdrant-client>=1.9.0,<2.0.0'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.17.0' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef score_and_persist(\n    score_month: str,\n    trip_types: str,\n\
+          \    sample: int,\n    s3_bucket: str,\n    s3_prefix: str,\n    model_uri:\
+          \ str,\n    qdrant_url: str,\n    data_dir: str = \"/tmp/tlc-trip-data\"\
+          ,\n) -> NamedTuple(\"ScoreOutputs\", [(\"n_scored\", int), (\"n_flagged\"\
+          , int), (\"threshold\", float)]):\n    \"\"\"Score one month, write flagged\
+          \ trips to Qdrant.\"\"\"\n    import logging\n    import os\n    import\
+          \ sys\n\n    logging.basicConfig(\n        level=logging.INFO,\n       \
+          \ format=\"%(asctime)s [%(levelname)s] %(name)s: %(message)s\",\n      \
+          \  datefmt=\"%H:%M:%S\",\n    )\n    sys.path.insert(0, \"/opt/pipeline\"\
+          )\n    if not os.path.isfile(\"/opt/pipeline/features.py\"):\n        raise\
+          \ RuntimeError(\n            \"Pipeline source missing at /opt/pipeline\
+          \ \"\n            \"(ConfigMap taxi-anomaly-pipeline-src was not mounted).\"\
+          \n        )\n    from anomaly_pipeline import load_artifact, resolve_data_dir,\
+          \ score_and_persist as run_score\n\n    types = [t.strip() for t in trip_types.split(\"\
+          ,\") if t.strip()]\n    sample_n = int(sample) if sample and int(sample)\
+          \ > 0 else None\n    dest = resolve_data_dir(\n        data_dir, s3_bucket,\
+          \ s3_prefix, score_month, score_month, types\n    )\n    artifact = load_artifact(model_s3_url=model_uri)\n\
+          \    result = run_score(\n        data_dir=str(dest),\n        score_month=score_month,\n\
+          \        trip_types=types,\n        artifact=artifact,\n        sample=sample_n,\n\
+          \        qdrant_url=qdrant_url,\n    )\n    return int(result.n_scored),\
+          \ int(result.n_flagged), float(result.threshold)\n\n"
+        image: python:3.11-slim
+        resources:
+          cpuLimit: 2.0
+          cpuRequest: 1.0
+          memoryLimit: 8.589934592
+          memoryRequest: 4.294967296
+          resourceCpuLimit: '2'
+          resourceCpuRequest: '1'
+          resourceMemoryLimit: 8Gi
+          resourceMemoryRequest: 4Gi
+    exec-train-model:
+      container:
+        args:
+        - --executor_input
+        - '{{$}}'
+        - --function_to_execute
+        - train_model
+        command:
+        - sh
+        - -c
+        - "\nif ! [ -x \"$(command -v pip)\" ]; then\n    python3 -m ensurepip ||\
+          \ python3 -m ensurepip --user || apt-get install python3-pip\nfi\n\nPIP_DISABLE_PIP_VERSION_CHECK=1\
+          \ python3 -m pip install --quiet --no-warn-script-location 'scikit-learn>=1.3.0'\
+          \ 'pandas>=2.0.0' 'pyarrow>=12.0.0' 'numpy>=1.24.0' 'joblib>=1.3.0' 'boto3>=1.34.0'\
+          \ 'qdrant-client>=1.9.0,<2.0.0'  &&  python3 -m pip install --quiet --no-warn-script-location\
+          \ 'kfp==2.17.0' '--no-deps' 'typing-extensions>=3.7.4,<5; python_version<\"\
+          3.9\"' && \"$0\" \"$@\"\n"
+        - sh
+        - -ec
+        - 'program_path=$(mktemp -d)
+
+
+          printf "%s" "$0" > "$program_path/ephemeral_component.py"
+
+          _KFP_RUNTIME=true python3 -m kfp.dsl.executor_main                         --component_module_path                         "$program_path/ephemeral_component.py"                         "$@"
+
+          '
+        - "\nimport kfp\nfrom kfp import dsl\nfrom kfp.dsl import *\nfrom typing import\
+          \ *\n\ndef train_model(\n    train_start: str,\n    train_end: str,\n  \
+          \  trip_types: str,\n    contamination: float,\n    sample: int,\n    s3_bucket:\
+          \ str,\n    s3_prefix: str,\n    model_upload_url: str,\n    data_dir: str\
+          \ = \"/tmp/tlc-trip-data\",\n) -> NamedTuple(\"TrainOutputs\", [(\"model_uri\"\
+          , str), (\"n_train\", int), (\"threshold\", float)]):\n    \"\"\"Download\
+          \ training months from MinIO, fit Isolation Forest, upload model.\"\"\"\n\
+          \    import logging\n    import os\n    import sys\n\n    logging.basicConfig(\n\
+          \        level=logging.INFO,\n        format=\"%(asctime)s [%(levelname)s]\
+          \ %(name)s: %(message)s\",\n        datefmt=\"%H:%M:%S\",\n    )\n    sys.path.insert(0,\
+          \ \"/opt/pipeline\")\n    if not os.path.isfile(\"/opt/pipeline/features.py\"\
+          ):\n        raise RuntimeError(\n            \"Pipeline source missing at\
+          \ /opt/pipeline \"\n            \"(ConfigMap taxi-anomaly-pipeline-src was\
+          \ not mounted).\"\n        )\n    from anomaly_pipeline import resolve_data_dir,\
+          \ train\n\n    types = [t.strip() for t in trip_types.split(\",\") if t.strip()]\n\
+          \    sample_n = int(sample) if sample and int(sample) > 0 else None\n  \
+          \  dest = resolve_data_dir(\n        data_dir, s3_bucket, s3_prefix, train_start,\
+          \ train_end, types\n    )\n    result = train(\n        data_dir=str(dest),\n\
+          \        train_start=train_start,\n        train_end=train_end,\n      \
+          \  trip_types=types,\n        contamination=contamination,\n        sample=sample_n,\n\
+          \        model_save_path=\"/tmp/model_artifact.joblib\",\n        model_upload_url=model_upload_url,\n\
+          \    )\n    uri = result.model_uri or model_upload_url\n    return uri,\
+          \ int(result.n_train), float(result.threshold)\n\n"
+        image: python:3.11-slim
+        resources:
+          cpuLimit: 2.0
+          cpuRequest: 1.0
+          memoryLimit: 8.589934592
+          memoryRequest: 4.294967296
+          resourceCpuLimit: '2'
+          resourceCpuRequest: '1'
+          resourceMemoryLimit: 8Gi
+          resourceMemoryRequest: 4Gi
+pipelineInfo:
+  description: Train Isolation Forest on NYC TLC trips in MinIO, score a month, and
+    persist flagged anomalies to Qdrant.
+  name: taxi-anomaly-detector
+root:
+  dag:
+    tasks:
+      score-and-persist:
+        cachingOptions: {}
+        componentRef:
+          name: comp-score-and-persist
+        dependentTasks:
+        - train-model
+        inputs:
+          parameters:
+            model_uri:
+              taskOutputParameter:
+                outputParameterKey: model_uri
+                producerTask: train-model
+            qdrant_url:
+              componentInputParameter: qdrant_url
+            s3_bucket:
+              componentInputParameter: s3_bucket
+            s3_prefix:
+              componentInputParameter: s3_prefix
+            sample:
+              componentInputParameter: sample
+            score_month:
+              componentInputParameter: score_month
+            trip_types:
+              componentInputParameter: trip_types
+        taskInfo:
+          name: Score month and persist to Qdrant
+      train-model:
+        cachingOptions:
+          enableCache: true
+        componentRef:
+          name: comp-train-model
+        inputs:
+          parameters:
+            contamination:
+              componentInputParameter: contamination
+            model_upload_url:
+              componentInputParameter: model_upload_url
+            s3_bucket:
+              componentInputParameter: s3_bucket
+            s3_prefix:
+              componentInputParameter: s3_prefix
+            sample:
+              componentInputParameter: sample
+            train_end:
+              componentInputParameter: train_end
+            train_start:
+              componentInputParameter: train_start
+            trip_types:
+              componentInputParameter: trip_types
+        taskInfo:
+          name: Train Isolation Forest
+  inputDefinitions:
+    parameters:
+      contamination:
+        defaultValue: 0.02
+        isOptional: true
+        parameterType: NUMBER_DOUBLE
+      model_upload_url:
+        defaultValue: s3://dev-data/models/taxi-anomaly/model.joblib
+        isOptional: true
+        parameterType: STRING
+      qdrant_url:
+        defaultValue: http://qdrant:6333
+        isOptional: true
+        parameterType: STRING
+      s3_bucket:
+        defaultValue: data
+        isOptional: true
+        parameterType: STRING
+      s3_prefix:
+        defaultValue: tlc-trip-data
+        isOptional: true
+        parameterType: STRING
+      sample:
+        defaultValue: 50000.0
+        isOptional: true
+        parameterType: NUMBER_INTEGER
+      score_month:
+        defaultValue: 2026-01
+        isOptional: true
+        parameterType: STRING
+      train_end:
+        defaultValue: 2025-12
+        isOptional: true
+        parameterType: STRING
+      train_start:
+        defaultValue: 2025-10
+        isOptional: true
+        parameterType: STRING
+      trip_types:
+        defaultValue: yellow_tripdata,green_tripdata
+        isOptional: true
+        parameterType: STRING
+schemaVersion: 2.1.0
+sdkVersion: kfp-2.17.0
+---
+platforms:
+  kubernetes:
+    deploymentSpec:
+      executors:
+        exec-score-and-persist:
+          configMapAsVolume:
+          - configMapName: taxi-anomaly-pipeline-src
+            configMapNameParameter:
+              runtimeValue:
+                constant: taxi-anomaly-pipeline-src
+            mountPath: /opt/pipeline
+            optional: false
+          secretAsEnv:
+          - keyToEnv:
+            - envVar: AWS_ACCESS_KEY_ID
+              secretKey: AWS_ACCESS_KEY_ID
+            - envVar: AWS_SECRET_ACCESS_KEY
+              secretKey: AWS_SECRET_ACCESS_KEY
+            - envVar: AWS_S3_ENDPOINT
+              secretKey: AWS_S3_ENDPOINT
+            - envVar: AWS_DEFAULT_REGION
+              secretKey: AWS_DEFAULT_REGION
+            optional: false
+            secretName: taxi-data
+            secretNameParameter:
+              runtimeValue:
+                constant: taxi-data
+        exec-train-model:
+          configMapAsVolume:
+          - configMapName: taxi-anomaly-pipeline-src
+            configMapNameParameter:
+              runtimeValue:
+                constant: taxi-anomaly-pipeline-src
+            mountPath: /opt/pipeline
+            optional: false
+          secretAsEnv:
+          - keyToEnv:
+            - envVar: AWS_ACCESS_KEY_ID
+              secretKey: AWS_ACCESS_KEY_ID
+            - envVar: AWS_SECRET_ACCESS_KEY
+              secretKey: AWS_SECRET_ACCESS_KEY
+            - envVar: AWS_S3_ENDPOINT
+              secretKey: AWS_S3_ENDPOINT
+            - envVar: AWS_DEFAULT_REGION
+              secretKey: AWS_DEFAULT_REGION
+            optional: false
+            secretName: taxi-data
+            secretNameParameter:
+              runtimeValue:
+                constant: taxi-data

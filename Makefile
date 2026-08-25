@@ -4,12 +4,12 @@
 NAMESPACE ?= ai-taxi-anomaly-detector
 RELEASE_NAME ?= ai-taxi-anomaly-detector
 CHART_DIR ?= chart
-TIMEOUT ?= 15m
+TIMEOUT ?= 25m
 ODS_NAMESPACE ?= redhat-ods-applications
 OPENSHIFT_USER ?= $(shell oc whoami 2>/dev/null)
 DASHBOARD_HOST ?= $(shell oc get route rhods-dashboard -n $(ODS_NAMESPACE) -o jsonpath='{.spec.host}' 2>/dev/null)
 
-.PHONY: help create-project install uninstall delete-project
+.PHONY: help create-project install uninstall delete-project compile-pipeline
 
 help: ## Display available targets
 	@echo "AI Taxi Anomaly Detector - Makefile"
@@ -23,6 +23,11 @@ help: ## Display available targets
 	@echo "  DASHBOARD_HOST=$(DASHBOARD_HOST)"
 	@echo ""
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage:\n"} /^[a-zA-Z_-]+:.*?##/ { printf "  \033[36m%-20s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
+compile-pipeline: ## Compile pipelines/kfp_pipeline.py to taxi_anomaly_pipeline.yaml
+	@echo "Compiling KFP pipeline..."
+	@pip install -q -r pipelines/requirements-kfp.txt
+	@python3 pipelines/kfp_pipeline.py
 
 create-project: ## Create an OpenShift project (oc new-project)
 	@echo "Creating OpenShift project: $(NAMESPACE)"

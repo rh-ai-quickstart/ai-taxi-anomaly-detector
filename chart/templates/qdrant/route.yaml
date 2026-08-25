@@ -1,0 +1,21 @@
+{{- if and .Values.qdrant.enabled .Values.qdrant.route.enabled .Values.global.openshift }}
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ include "ai-taxi-anomaly-detector.qdrantName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-taxi-anomaly-detector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: qdrant
+spec:
+  to:
+    kind: Service
+    name: {{ include "ai-taxi-anomaly-detector.qdrantName" . }}
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
+{{- end }}

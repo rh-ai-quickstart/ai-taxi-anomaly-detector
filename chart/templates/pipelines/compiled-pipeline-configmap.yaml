@@ -1,0 +1,13 @@
+{{- if and .Values.dataSciencePipelines.enabled .Values.dataSciencePipelines.uploadPipeline }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taxi-anomaly-compiled-pipeline
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-taxi-anomaly-detector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pipelines
+data:
+  taxi_anomaly_pipeline.yaml: |
+{{ .Files.Get "files/pipelines/taxi_anomaly_pipeline.yaml" | indent 4 }}
+{{- end }}

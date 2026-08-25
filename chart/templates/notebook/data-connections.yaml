@@ -1,4 +1,4 @@
-{{- if and .Values.notebook.enabled .Values.global.openshift .Values.dataConnections.enabled }}
+{{- if and .Values.global.openshift .Values.dataConnections.enabled }}
 {{- range .Values.dataConnections.connections }}
 ---
 apiVersion: v1

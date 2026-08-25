@@ -69,6 +69,7 @@ minio:
     names:
       - dev-data
       - data
+      - pipeline-artifacts
 
   serviceAccount:
     create: false
@@ -123,6 +124,55 @@ dataConnections:
     - name: taxi-data
       displayName: "Taxi Data (MinIO)"
       bucket: data
+
+# Qdrant vector store for flagged trip anomalies (KFP score step + local CLI).
+qdrant:
+  enabled: true
+  image:
+    repository: docker.io/qdrant/qdrant
+    tag: v1.13.6
+    pullPolicy: IfNotPresent
+  persistence:
+    size: 5Gi
+    storageClassName: ""
+  resources:
+    limits:
+      cpu: "1"
+      memory: 2Gi
+    requests:
+      cpu: 250m
+      memory: 512Mi
+  route:
+    enabled: true
+
+# OpenShift AI Data Science Pipelines (KFP v2).
+# Reuses the chart MinIO for artifacts; MariaDB is deployed by the DSPA operator.
+dataSciencePipelines:
+  enabled: true
+  name: dspa
+  enableSamplePipeline: false
+  uploadPipeline: true
+  uploadPipelineName: taxi-anomaly-detector
+  database:
+    name: mlpipeline
+    pvcSize: 5Gi
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 1Gi
+  objectStorage:
+    bucket: pipeline-artifacts
+    # Empty host defaults to minio.<namespace>.svc.cluster.local
+    host: ""
+    port: "9000"
+    scheme: http
+    s3CredentialsSecret:
+      secretName: pipeline-artifacts
+      accessKey: AWS_ACCESS_KEY_ID
+      secretKey: AWS_SECRET_ACCESS_KEY
 
 # Jupyter notebook (OpenShift AI workbench)
 notebook:

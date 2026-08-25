@@ -1,0 +1,15 @@
+{{- if .Values.dataSciencePipelines.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taxi-anomaly-pipeline-src
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-taxi-anomaly-detector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pipelines
+data:
+{{- range $name := tuple "anomaly_pipeline.py" "deltas.py" "features.py" "model.py" "qdrant_io.py" "s3_io.py" }}
+  {{ $name }}: |
+{{ $.Files.Get (printf "files/pipelines/%s" $name) | indent 4 }}
+{{- end }}
+{{- end }}

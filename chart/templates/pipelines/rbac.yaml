@@ -1,0 +1,41 @@
+{{- if .Values.dataSciencePipelines.enabled }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "ai-taxi-anomaly-detector.fullname" . }}-pipeline-runtime
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-taxi-anomaly-detector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pipelines
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - taxi-data
+      - taxi-dev-data
+      - pipeline-artifacts
+      - minio
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames:
+      - taxi-anomaly-pipeline-src
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "ai-taxi-anomaly-detector.fullname" . }}-pipeline-runtime
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-taxi-anomaly-detector.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pipelines
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "ai-taxi-anomaly-detector.fullname" . }}-pipeline-runtime
+subjects:
+  - kind: Group
+    apiGroup: rbac.authorization.k8s.io
+    name: system:serviceaccounts:{{ .Release.Namespace }}
+{{- end }}

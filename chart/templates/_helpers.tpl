@@ -88,3 +88,17 @@ Whether to bundle notebooks in a ConfigMap from chart/files/notebooks
 true
 {{- end -}}
 {{- end }}
+
+{{/*
+Data Science Pipelines Application name
+*/}}
+{{- define "ai-taxi-anomaly-detector.dspaName" -}}
+{{- .Values.dataSciencePipelines.name | default "dspa" }}
+{{- end }}
+
+{{/*
+Qdrant service name (must match KFP default qdrant_url)
+*/}}
+{{- define "ai-taxi-anomaly-detector.qdrantName" -}}
+qdrant
+{{- end }}

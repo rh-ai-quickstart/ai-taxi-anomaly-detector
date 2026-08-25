@@ -3,7 +3,7 @@ Orchestration script for the taxi trip anomaly detection pipeline.
 
 Pipeline Stages
 ===============
-1. Validate input directory.
+1. Resolve input (local parquet directory and/or MinIO prefix).
 2. Load + prepare training data (features module).
 3. Load + prepare scoring data (features module).
 4. Optionally subsample for fast iteration (--sample).
@@ -16,30 +16,45 @@ Pipeline Stages
 
 Usage
 =====
-    python anomaly_pipeline.py \
-        --data-dir /path/to/parquets \
-        --train-start 2025-01 --train-end 2025-12 \
-        --score-month 2026-01 \
-        --contamination 0.02 \
-        --model-save-path ./model_artifact/model.joblib \
+    python anomaly_pipeline.py \\
+        --data-dir /path/to/parquets \\
+        --train-start 2025-01 --train-end 2025-12 \\
+        --score-month 2026-01 \\
+        --contamination 0.02 \\
+        --model-save-path ./model_artifact/model.joblib \\
+        --model-upload-url s3://dev-data/models/taxi-anomaly/model.joblib
+
+OpenShift / MinIO:
+
+    python anomaly_pipeline.py \\
+        --s3-bucket data --s3-prefix tlc-trip-data \\
+        --data-dir /tmp/tlc-trip-data \\
+        --train-start 2025-10 --train-end 2025-12 \\
+        --score-month 2026-01 \\
+        --sample 50000 \\
         --model-upload-url s3://dev-data/models/taxi-anomaly/model.joblib
 """
+
+from __future__ import annotations
 
 import argparse
 import logging
 import os
 import sys
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
-import boto3
 import numpy as np
+import pandas as pd
 
-from deltas import compute_deltas
+from deltas import compute_deltas_from_stats
 from features import FEATURE_NAMES, prepare_data
 from model import (
     ModelArtifact,
     compute_threshold,
     flag_anomalies,
+    load_model,
     save_model,
     score_trips,
     train_isolation_forest,
@@ -50,6 +65,8 @@ from qdrant_io import (
     get_client,
     upsert_anomalies,
 )
+from s3_io import download_file, download_trip_parquets, get_client as get_s3_client
+from s3_io import parse_s3_url, upload_file
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +86,234 @@ def _setup_logging(verbosity: int = 0) -> None:
     )
 
 
+def _subsample(
+    df: pd.DataFrame,
+    X: np.ndarray,
+    sample: int | None,
+    label: str,
+) -> tuple[pd.DataFrame, np.ndarray]:
+    if not sample or len(df) <= sample:
+        return df, X
+    idx = np.random.RandomState(42).choice(len(df), sample, replace=False)
+    logger.info("Subsampled %s to %d rows", label, sample)
+    return df.iloc[idx].reset_index(drop=True), X[idx]
+
+
+def _build_artifact(
+    model,
+    threshold: float,
+    df_train: pd.DataFrame,
+    contamination: float,
+) -> ModelArtifact:
+    raw_train_vals = df_train[FEATURE_NAMES].values
+    train_medians = np.median(raw_train_vals, axis=0)
+    train_mads = np.median(np.abs(raw_train_vals - train_medians), axis=0)
+    train_mads = np.where(train_mads == 0, 1.0, train_mads)
+    return ModelArtifact(
+        model=model,
+        threshold=threshold,
+        train_medians=train_medians,
+        train_mads=train_mads,
+        feature_names=FEATURE_NAMES,
+        logp_idx=[1, 2, 3, 4, 5, 6],
+        contamination=contamination,
+    )
+
+
+def resolve_data_dir(
+    data_dir: str,
+    s3_bucket: str | None,
+    s3_prefix: str,
+    start_ym: str,
+    end_ym: str,
+    trip_types: list[str],
+) -> Path:
+    """Return a local directory of parquet files, downloading from MinIO when asked."""
+    dest = Path(data_dir)
+    if s3_bucket:
+        if dest.name == "__local__" or not dest.is_absolute():
+            dest = Path(data_dir if data_dir != "__local__" else "/tmp/tlc-trip-data")
+        dest.mkdir(parents=True, exist_ok=True)
+        client = get_s3_client()
+        download_trip_parquets(
+            client, s3_bucket, s3_prefix, dest, start_ym, end_ym, trip_types
+        )
+        return dest
+    if not dest.is_dir():
+        raise FileNotFoundError(f"Data directory not found: {dest}")
+    return dest
+
+
+def persist_model(
+    artifact: ModelArtifact,
+    model_save_path: str | None,
+    model_upload_url: str | None,
+) -> str | None:
+    """Save locally and/or upload to S3. Returns the S3 URI when uploaded."""
+    if not model_save_path and not model_upload_url:
+        return None
+
+    if model_save_path:
+        save_model(artifact, model_save_path)
+
+    if not model_upload_url:
+        return None
+
+    bucket, key = parse_s3_url(model_upload_url)
+    local_tmp = Path(model_save_path) if model_save_path else Path("/tmp/model_artifact.joblib")
+    if not model_save_path:
+        save_model(artifact, local_tmp)
+    uri = upload_file(get_s3_client(), local_tmp, bucket, key)
+    logger.info("Model artifact uploaded to %s", uri)
+    return uri
+
+
+@dataclass
+class TrainResult:
+    artifact: ModelArtifact
+    n_train: int
+    threshold: float
+    model_uri: str | None
+
+
+def train(
+    data_dir: str,
+    train_start: str,
+    train_end: str,
+    trip_types: list[str],
+    contamination: float = 0.02,
+    sample: int | None = None,
+    anomaly_threshold: float | None = None,
+    model_save_path: str | None = None,
+    model_upload_url: str | None = None,
+) -> TrainResult:
+    """Train Isolation Forest and optionally persist the ModelArtifact."""
+    logger.info("Loading training data (%s → %s)", train_start, train_end)
+    df_train, X_train = prepare_data(data_dir, train_start, train_end, trip_types)
+    df_train, X_train = _subsample(df_train, X_train, sample, "training")
+    logger.info("Training set: %d trips, feature matrix %s", len(df_train), X_train.shape)
+
+    logger.info("Training Isolation Forest (contamination=%.3f)", contamination)
+    model = train_isolation_forest(X_train, contamination=contamination)
+    train_scores = score_trips(model, X_train)
+    threshold = (
+        anomaly_threshold
+        if anomaly_threshold is not None
+        else compute_threshold(train_scores, contamination)
+    )
+    logger.info("Anomaly threshold: %.4f", threshold)
+
+    artifact = _build_artifact(model, threshold, df_train, contamination)
+    model_uri = persist_model(artifact, model_save_path, model_upload_url)
+    return TrainResult(
+        artifact=artifact,
+        n_train=len(df_train),
+        threshold=threshold,
+        model_uri=model_uri,
+    )
+
+
+@dataclass
+class ScoreResult:
+    n_scored: int
+    n_flagged: int
+    threshold: float
+
+
+def score_and_persist(
+    data_dir: str,
+    score_month: str,
+    trip_types: list[str],
+    artifact: ModelArtifact,
+    sample: int | None = None,
+    qdrant_url: str = "http://localhost:6333",
+) -> ScoreResult:
+    """Score a month, compute deltas from artifact stats, and upsert Qdrant."""
+    logger.info("Loading scoring data (%s)", score_month)
+    df_score, X_score = prepare_data(data_dir, score_month, score_month, trip_types)
+    df_score, X_score = _subsample(df_score, X_score, sample, "scoring")
+    logger.info("Scoring set: %d trips, feature matrix %s", len(df_score), X_score.shape)
+
+    scores = score_trips(artifact.model, X_score)
+    flags = flag_anomalies(scores, threshold=artifact.threshold)
+    n_flagged = int(flags.sum())
+    pct = n_flagged / len(flags) * 100 if len(flags) else 0.0
+    logger.info("Flagged %d / %d trips (%.2f%%)", n_flagged, len(flags), pct)
+
+    if n_flagged == 0:
+        logger.info("No anomalies flagged — nothing to write to Qdrant.")
+        return ScoreResult(n_scored=len(flags), n_flagged=0, threshold=artifact.threshold)
+
+    df_anomalies = df_score[flags].copy().reset_index(drop=True)
+    anomaly_scores = scores[flags]
+    X_anomalies = X_score[flags]
+    raw_anomalies = df_anomalies[FEATURE_NAMES].values
+    deltas_df = compute_deltas_from_stats(
+        raw_anomalies,
+        artifact.train_medians,
+        artifact.train_mads,
+        FEATURE_NAMES,
+    )
+
+    logger.info("Writing %d anomalies to Qdrant (%s)", n_flagged, qdrant_url)
+    client = get_client(qdrant_url)
+    ensure_collection(client)
+    payloads = build_payloads(df_anomalies, deltas_df, anomaly_scores, artifact.threshold)
+    upsert_anomalies(client, df_anomalies, X_anomalies, payloads)
+    logger.info("Pipeline finished successfully — %d anomalies written to Qdrant", n_flagged)
+    return ScoreResult(
+        n_scored=len(flags),
+        n_flagged=n_flagged,
+        threshold=artifact.threshold,
+    )
+
+
+def load_artifact(model_path: str | None = None, model_s3_url: str | None = None) -> ModelArtifact:
+    """Load a ModelArtifact from a local path or s3:// URI."""
+    if model_path:
+        return load_model(model_path)
+    if not model_s3_url:
+        raise ValueError("Provide model_path or model_s3_url")
+    bucket, key = parse_s3_url(model_s3_url)
+    tmp = Path(tempfile.mkstemp(suffix=".joblib")[1])
+    download_file(get_s3_client(), bucket, key, tmp)
+    return load_model(tmp)
+
+
+def run(args: argparse.Namespace) -> None:
+    trip_types = list(args.trip_types)
+    start_ym = min(args.train_start, args.score_month)
+    end_ym = max(args.train_end, args.score_month)
+    data_dir = resolve_data_dir(
+        args.data_dir,
+        args.s3_bucket,
+        args.s3_prefix,
+        start_ym,
+        end_ym,
+        trip_types,
+    )
+
+    train_result = train(
+        data_dir=str(data_dir),
+        train_start=args.train_start,
+        train_end=args.train_end,
+        trip_types=trip_types,
+        contamination=args.contamination,
+        sample=args.sample,
+        anomaly_threshold=args.anomaly_threshold,
+        model_save_path=args.model_save_path,
+        model_upload_url=args.model_upload_url,
+    )
+    score_and_persist(
+        data_dir=str(data_dir),
+        score_month=args.score_month,
+        trip_types=trip_types,
+        artifact=train_result.artifact,
+        sample=args.sample,
+        qdrant_url=args.qdrant_url,
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Isolation Forest anomaly detection pipeline → Qdrant"
@@ -77,6 +322,16 @@ def main() -> None:
         "--data-dir",
         default="__local__",
         help="Directory containing *_tripdata_YYYY-MM.parquet files",
+    )
+    parser.add_argument(
+        "--s3-bucket",
+        default=None,
+        help="If set, download parquet files from this MinIO/S3 bucket first",
+    )
+    parser.add_argument(
+        "--s3-prefix",
+        default="tlc-trip-data",
+        help="Object key prefix in the bucket (Helm import default: tlc-trip-data)",
     )
     parser.add_argument(
         "--train-start",
@@ -113,14 +368,14 @@ def main() -> None:
     )
     parser.add_argument(
         "--qdrant-url",
-        default="http://localhost:6333",
-        help="Qdrant gRPC/REST endpoint",
+        default=os.environ.get("QDRANT_URL", "http://localhost:6333"),
+        help="Qdrant REST endpoint",
     )
     parser.add_argument(
         "--sample",
         type=int,
         default=None,
-        help="If set, sample N trips per month for faster debugging",
+        help="If set, sample N trips per split for faster debugging",
     )
     parser.add_argument(
         "--model-save-path",
@@ -144,143 +399,11 @@ def main() -> None:
     _setup_logging(args.verbose)
     logger.info("Pipeline started")
     logger.debug("Arguments: %s", vars(args))
-
-    # ── Stage 1: Validate input directory ────────────────────────────────
-    data_dir = Path(args.data_dir)
-    if not data_dir.is_dir():
-        logger.error("Data directory not found: %s", data_dir)
+    try:
+        run(args)
+    except FileNotFoundError as exc:
+        logger.error("%s", exc)
         sys.exit(1)
-
-    # ── Stage 2: Load and prepare training data ──────────────────────────
-    logger.info(
-        "Stage 1/10: Loading training data (%s → %s)",
-        args.train_start,
-        args.train_end,
-    )
-    df_train, X_train = prepare_data(
-        str(data_dir), args.train_start, args.train_end, args.trip_types
-    )
-    logger.info("Training set: %d trips, feature matrix %s", len(df_train), X_train.shape)
-
-    # ── Stage 3: Load and prepare scoring data ───────────────────────────
-    logger.info(
-        "Stage 2/10: Loading scoring data (%s)",
-        args.score_month,
-    )
-    df_score, X_score = prepare_data(
-        str(data_dir), args.score_month, args.score_month, args.trip_types
-    )
-    logger.info("Scoring set: %d trips, feature matrix %s", len(df_score), X_score.shape)
-
-    # ── Stage 4: Optional subsampling for fast iteration ─────────────────
-    if args.sample and len(df_train) > args.sample:
-        idx = np.random.RandomState(42).choice(
-            len(df_train), args.sample, replace=False
-        )
-        df_train = df_train.iloc[idx].reset_index(drop=True)
-        X_train = X_train[idx]
-        logger.info("Subsampled training to %d rows", len(df_train))
-
-    if args.sample and len(df_score) > args.sample:
-        idx = np.random.RandomState(42).choice(
-            len(df_score), args.sample, replace=False
-        )
-        df_score = df_score.iloc[idx].reset_index(drop=True)
-        X_score = X_score[idx]
-        logger.info("Subsampled scoring to %d rows", len(df_score))
-
-    # ── Stage 5: Train Isolation Forest ─────────────────────────────────
-    logger.info("Stage 3/10: Training Isolation Forest (contamination=%.3f)", args.contamination)
-    model = train_isolation_forest(X_train, contamination=args.contamination)
-
-    # ── Stage 6: Compute threshold from training scores ─────────────────
-    logger.info("Stage 4/10: Calibrating anomaly threshold on training data")
-    train_scores = score_trips(model, X_train)
-    threshold = (
-        args.anomaly_threshold
-        if args.anomaly_threshold is not None
-        else compute_threshold(train_scores, args.contamination)
-    )
-    logger.info("Anomaly threshold: %.4f", threshold)
-
-    # ── Stage 7: Save model artifact (optional) ─────────────────────────
-    if args.model_save_path or args.model_upload_url:
-        logger.info("Stage 5/10: Saving model artifact")
-        raw_train_vals = df_train[FEATURE_NAMES].values
-        train_medians = np.median(raw_train_vals, axis=0)
-        train_mads = np.median(np.abs(raw_train_vals - train_medians), axis=0)
-        train_mads = np.where(train_mads == 0, 1.0, train_mads)
-
-        artifact = ModelArtifact(
-            model=model,
-            threshold=threshold,
-            train_medians=train_medians,
-            train_mads=train_mads,
-            feature_names=FEATURE_NAMES,
-            logp_idx=[1, 2, 3, 4, 5, 6],
-            contamination=args.contamination,
-        )
-
-        if args.model_save_path:
-            save_model(artifact, args.model_save_path)
-
-        if args.model_upload_url:
-            import urllib.parse
-            parsed = urllib.parse.urlparse(args.model_upload_url)
-            bucket = parsed.hostname
-            key = parsed.path.lstrip("/")
-            local_tmp = Path("/tmp/model_artifact.joblib")
-            save_model(artifact, local_tmp)
-
-            logger.info("Uploading model artifact to %s", args.model_upload_url)
-            s3 = boto3.client(
-                "s3",
-                endpoint_url=os.environ.get("AWS_S3_ENDPOINT", "http://minio:9000"),
-                aws_access_key_id=os.environ.get("AWS_ACCESS_KEY_ID", "minio"),
-                aws_secret_access_key=os.environ.get("AWS_SECRET_ACCESS_KEY", "minio123"),
-            )
-            s3.upload_file(str(local_tmp), bucket, key)
-            logger.info("Model artifact uploaded to s3://%s/%s", bucket, key)
-
-    # ── Stage 8: Score scoring-month trips and flag anomalies ────────────
-    logger.info("Stage 6/10: Scoring %d trips for anomalies", len(X_score))
-    scores = score_trips(model, X_score)
-
-    flags = flag_anomalies(scores, threshold=threshold)
-    n_flagged = int(flags.sum())
-    pct = n_flagged / len(flags) * 100
-    logger.info("Flagged %d / %d trips (%.2f%%)", n_flagged, len(flags), pct)
-
-    if n_flagged == 0:
-        logger.info("No anomalies flagged — nothing to write to Qdrant. Pipeline complete.")
-        return
-
-    # Subset DataFrames to flagged anomalies only
-    df_anomalies = df_score[flags].copy().reset_index(drop=True)
-    anomaly_scores = scores[flags]
-    X_anomalies = X_score[flags]
-    logger.info(
-        "Anomaly subset: %d trips, score range [%.4f, %.4f]",
-        len(df_anomalies),
-        anomaly_scores.min(),
-        anomaly_scores.max(),
-    )
-
-    # ── Stage 9: Compute explainability deltas ──────────────────────────
-    logger.info("Stage 7/10: Computing explainability deltas for %d anomalies", len(df_anomalies))
-    raw_train = df_train[FEATURE_NAMES].values
-    raw_anomalies = df_anomalies[FEATURE_NAMES].values
-    deltas_df = compute_deltas(raw_train, raw_anomalies, FEATURE_NAMES)
-
-    # ── Stage 10: Persist to Qdrant ────────────────────────────────────
-    logger.info("Stage 8/10: Writing %d anomalies to Qdrant (%s)", n_flagged, args.qdrant_url)
-    client = get_client(args.qdrant_url)
-    ensure_collection(client)
-
-    payloads = build_payloads(df_anomalies, deltas_df, anomaly_scores, threshold)
-    upsert_anomalies(client, df_anomalies, X_anomalies, payloads)
-
-    logger.info("Pipeline finished successfully — %d anomalies written to Qdrant", n_flagged)
 
 
 if __name__ == "__main__":

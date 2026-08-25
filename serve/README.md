@@ -41,8 +41,8 @@ podman push quay.io/your-org/taxi-anomaly-serve:latest
        --model-save-path ./model_artifact/model.joblib \
        --model-upload-url s3://dev-data/models/taxi-anomaly/model.joblib
    ```
-   The upload uses MinIO credentials from `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
-   env vars (defaults: `minio` / `minio123`).
+   The DSPA pipeline also writes this object when you run **taxi-anomaly-detector**
+   from the OpenShift AI dashboard (`sample=50000` by default).
 
 2. Update the image in `k8s/inference_service.yaml` to point to your registry.
 

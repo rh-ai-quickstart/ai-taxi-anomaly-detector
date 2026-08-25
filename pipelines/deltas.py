@@ -21,6 +21,35 @@ from features import FEATURE_NAMES
 logger = logging.getLogger(__name__)
 
 
+def compute_deltas_from_stats(
+    raw_anomalies: np.ndarray,
+    medians: np.ndarray,
+    mads: np.ndarray,
+    feature_names: list[str] | None = None,
+) -> pd.DataFrame:
+    """Compute per-feature MAD deltas using precomputed training statistics.
+
+    The Data Science Pipeline score step (and the KServe /explain path) only
+    have the ModelArtifact medians/MADs — not the full training matrix.
+    """
+    if feature_names is None:
+        feature_names = FEATURE_NAMES
+
+    safe_mads = np.where(mads == 0, 1.0, mads)
+    deltas = (raw_anomalies - medians) / safe_mads
+    deltas = np.clip(deltas, -100, 100)
+
+    logger.info(
+        "Computed deltas for %d anomalous trips across %d features",
+        deltas.shape[0],
+        deltas.shape[1],
+    )
+    return pd.DataFrame(
+        deltas,
+        columns=[f"{fn}_delta" for fn in feature_names],
+    )
+
+
 def compute_deltas(
     raw_train: np.ndarray,
     raw_anomalies: np.ndarray,
@@ -46,27 +75,11 @@ def compute_deltas(
     if feature_names is None:
         feature_names = FEATURE_NAMES
 
-    # Median of each feature across the entire training set
     medians = np.median(raw_train, axis=0)
     logger.debug("Training medians: %s", dict(zip(feature_names, medians)))
 
-    # Median Absolute Deviation — more robust to outliers than std-dev
     mads = np.median(np.abs(raw_train - medians), axis=0)
-    # Avoid division by zero for constant features
     mads = np.where(mads == 0, 1.0, mads)
     logger.debug("Training MADs: %s", dict(zip(feature_names, mads)))
 
-    # Delta = signed MAD-distance from the training median
-    deltas = (raw_anomalies - medians) / mads
-    deltas = np.clip(deltas, -100, 100)
-
-    logger.info(
-        "Computed deltas for %d anomalous trips across %d features",
-        deltas.shape[0],
-        deltas.shape[1],
-    )
-
-    return pd.DataFrame(
-        deltas,
-        columns=[f"{fn}_delta" for fn in feature_names],
-    )
+    return compute_deltas_from_stats(raw_anomalies, medians, mads, feature_names)
